@@ -185,6 +185,8 @@ pub struct Rule {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub fallback: Vec<String>,
+    #[serde(default, skip_serializing_if = "FallbackOptions::is_default")]
+    pub fallback_options: FallbackOptions,
     /// Health check interval (seconds) for rules with fallbacks; also the
     /// retry cooldown for UDP-only rules, which cannot be probed.
     #[serde(
@@ -198,6 +200,27 @@ pub struct Rule {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FallbackOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub race_delay_ms: Option<std::num::NonZeroU16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_successes: Option<std::num::NonZeroU8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub separate_health: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_udp_sessions: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub udp_trial: bool,
+}
+
+impl FallbackOptions {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 fn string_or_strings<'de, D: serde::Deserializer<'de>>(
@@ -741,6 +764,19 @@ mod tests {
             }"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn fallback_options_roundtrip_and_defaults_stay_implicit() {
+        let json = r#"{"rules":[{"listen":"127.0.0.1:1","target":"a:1","fallback":"b:1","fallback_options":{"race_delay_ms":500,"separate_health":true,"keep_udp_sessions":true,"udp_trial":true,"recovery_successes":2}},{"listen":"127.0.0.1:2","target":"a:1"}]}"#;
+        let config = parse_config(json).unwrap();
+        let rules = serde_json::to_value(&config.users[0].rules).unwrap();
+        assert_eq!(
+            rules[0]["fallback_options"],
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["rules"][0]["fallback_options"]
+        );
+        assert!(rules[1].get("fallback_options").is_none());
+        assert!(parse_config(&json.replace("successes\":2", "successes\":0")).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::accounting::RemoteLimits;
@@ -64,6 +64,7 @@ struct RuleSpec {
     protocol: Protocol,
     targets: Vec<String>,
     check_secs: u64,
+    options: config::FallbackOptions,
 }
 
 impl RuleSpec {
@@ -88,6 +89,7 @@ pub type PoolMap = HashMap<(SocketAddr, Protocol), Arc<TargetPool>>;
 struct RunningRule {
     _stop: watch::Sender<()>,
     pool: Arc<TargetPool>,
+    udp_pool: Option<Arc<TargetPool>>,
     tcp: Option<Arc<TcpListener>>,
     udp: Option<Vec<Arc<udp::Endpoint>>>,
 }
@@ -104,7 +106,7 @@ pub struct Runtime {
     pools: watch::Sender<Arc<PoolMap>>,
     db: Option<Arc<StateDb>>,
     remote: Arc<RemoteLimits>,
-    permits: Arc<Semaphore>,
+    permits: Arc<pool::Probes>,
     started: bool,
 }
 
@@ -152,6 +154,7 @@ impl Runtime {
                         .cloned()
                         .collect(),
                     check_secs: rule.check_secs,
+                    options: rule.fallback_options,
                 });
             }
         }
@@ -306,7 +309,13 @@ impl Runtime {
         self.pools.send_replace(Arc::new(
             self.rules
                 .iter()
-                .map(|(spec, rule)| ((spec.listen, spec.protocol), rule.pool.clone()))
+                .flat_map(|(spec, rule)| {
+                    std::iter::once(((spec.listen, spec.protocol), rule.pool.clone())).chain(
+                        rule.udp_pool
+                            .iter()
+                            .map(|udp| ((spec.listen, Protocol::Udp), udp.clone())),
+                    )
+                })
                 .collect(),
         ));
 
@@ -330,7 +339,23 @@ impl Runtime {
         // UDP-only targets cannot be probed over TCP; they recover via
         // a retry cooldown instead of the probe task.
         let cooldown = (has_fallback && !spec.protocol.tcp()).then_some(check_interval);
-        let pool = TargetPool::new(spec.user.clone(), spec.targets.clone(), cooldown);
+        let pool = TargetPool::configured(
+            spec.user.clone(),
+            spec.targets.clone(),
+            cooldown,
+            spec.options,
+        );
+        let udp_pool = (spec.options.separate_health
+            && spec.protocol == Protocol::Both
+            && has_fallback)
+            .then(|| {
+                TargetPool::configured(
+                    spec.user.clone(),
+                    spec.targets.clone(),
+                    Some(check_interval),
+                    spec.options,
+                )
+            });
         if has_fallback && spec.protocol.tcp() {
             tokio::spawn(pool::probe(
                 pool.clone(),
@@ -348,7 +373,12 @@ impl Runtime {
             ));
         }
         if let Some(endpoints) = &udp {
-            tokio::spawn(udp::serve(endpoints.clone(), pool.clone(), quota, stop));
+            tokio::spawn(udp::serve(
+                endpoints.clone(),
+                udp_pool.as_ref().unwrap_or(&pool).clone(),
+                quota,
+                stop,
+            ));
         }
         info!(user = %spec.user, "{}", spec.describe());
         self.rules.insert(
@@ -356,6 +386,7 @@ impl Runtime {
             RunningRule {
                 _stop: stop_tx,
                 pool,
+                udp_pool,
                 tcp,
                 udp,
             },

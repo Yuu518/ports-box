@@ -3,7 +3,7 @@
 A TCP/UDP port forwarder for Linux with per-user traffic quotas.
 
 - **Users as groups**: each username is a group that can hold multiple port-forwarding rules, and every rule can be enabled/disabled individually; for single-user setups, just write `rules` at the top level
-- **Failover (fallback)**: each rule can have multiple backup targets — when the primary target is unavailable it automatically switches by priority and switches back once the primary recovers; rules that include TCP detect recovery via background health checks (every 10 seconds by default)
+- **Failover (fallback)**: each rule can have multiple backup targets. Traffic and background checks detect failures and recovery. Optional settings control staggered TCP connections, independent protocol health and UDP failback.
 - **Domain name resolution**: forwarding targets can be domain names, resolved using the host's DNS configuration (`/etc/resolv.conf`, `/etc/hosts`) and cached according to record TTL — after a domain's records change, new connections automatically use the new address without a restart
 - **Traffic quotas (optional)**: quotas can be set per user, or a single `total_quota` can be split evenly among users without an individual quota; if neither is set, that user is **unlimited** (usage is recorded but not enforced); usage follows the carrier billing model — each **local wall-clock hour** is a billing period charged as the **larger of inbound and outbound** in that hour (`max(upload, download)`), and billed usage is the sum over hours
 - **Remote sync (optional)**: instead of a fixed local quota, keep a balance per user that is reconciled against the provider's traffic packages (currently Volcengine shared traffic packages), so the remaining traffic matches the provider console; new packages are credited to all users or to one user, and balances can be transferred between users (see "Remote sync" below)
@@ -216,6 +216,7 @@ users:
 | `rules[].listen` | Listen address (`IP:port`) |
 | `rules[].target` | Forwarding target (`host:port`, domain names supported — see "Domain name resolution" below) |
 | `rules[].fallback` | Optional; backup target(s), a single string or a list (in order as second, third priority, …); switches over automatically when `target` is unavailable and switches back on recovery |
+| `rules[].fallback_options` | Optional settings for TCP connection attempts, recovery and UDP sessions. See below. |
 | `rules[].check_secs` | Optional, default `10`; health check interval in seconds. Rules that include TCP probe each target with a TCP connection; `udp` rules cannot be probed, so a failed target instead cools down for this duration before being retried |
 | `rules[].protocol` | `both` (default, forwards TCP and UDP on the same port) / `tcp` / `udp` |
 | `rules[].enabled` | Default `true`; set `false` to disable the port |
@@ -223,11 +224,38 @@ users:
 
 Traffic values can be written as integers (bytes) or strings: `"500MB"`, `"10GB"`, `"1.5TB"` (base 1024, case-insensitive).
 
-**Fallback behavior**: targets are tried in priority order `target` → `fallback[0]` → `fallback[1]` …, and the first healthy one is used.
-A connection failure (including the 5-second timeout) immediately moves to the next target; once a higher-priority target recovers (detected by health checks), **new** connections automatically switch back — established TCP connections are not interrupted and finish naturally, while UDP sessions are actively terminated so the client's next packet goes back to the primary target. When all targets are down, the primary target keeps being retried.
-Pure `udp` rules cannot be probed (the target may not listen on TCP), so they fall back to a passive mode: a failed target cools down for `check_secs` seconds and is retried by new sessions, making the switch-back granularity roughly equal to that cooldown.
-An explicit UDP refusal or unreachable error also triggers failover. Silence alone does not mark a target down.
-Health checks for all rules run in parallel, with at most 16 probes in flight at once.
+**Fallback behavior**. By default, each connection tries healthy targets in order, starting with `target` and then the entries in `fallback`. Each TCP target has a 5-second budget including DNS. A failed attempt advances to the next target. Local resource errors and DNS failures do not mark a target down for other clients. Established TCP connections stay open when priority changes. By default UDP sessions reopen on the next packet after a switch.
+
+TCP checks have a separate 3-second budget. Healthy targets with recent traffic confirmations skip checks. Idle checks are staggered by target and concurrent checks of the same address share a result. The process permits four probes per available CPU, with a minimum of 16 and a maximum of 64, reserving a quarter of the capacity for recovery. Failed targets retry after 1, 2, 4, 8 seconds and so on up to `check_secs`. Repeated failures shortly after recovery extend this delay. When all targets fail, checks for all targets are scheduled immediately. Only one client at a time retries the primary, at most once a second. Other TCP clients wait up to 5 seconds for a healthy target.
+
+UDP-only rules use a cooldown of `check_secs`. Explicit refusals and unreachable errors trigger failover. For a hostname with multiple IPs, new sessions try remaining addresses before abandoning the target. Already sent datagrams are never replayed. Silence alone does not mark a target down.
+
+All fields in `fallback_options` are optional. The dashboard exposes them under **Fallback settings** in the rule editor. The overview shows the preferred target, switch count, last TCP connection time, last success, last error, consecutive failures and next scheduled check or retry. Counters reset when the rule restarts.
+
+| Option | Default | Effect |
+|---|---|---|
+| `race_delay_ms` | omitted | Strict order when omitted. With a value of 1–65535, start another TCP target after that delay or immediately on failure. The first successful connection wins for that request. Cancelling a slower attempt does not mark it down. |
+| `recovery_successes` | automatic | Require 1–255 consecutive successful checks or confirmations before failback. Automatic mode needs one success, or two if a target failed again within 30 seconds of recovery. When all targets are down, the first success restores service. |
+| `separate_health` | `false` | On `both` rules, let TCP and UDP choose different targets. Leave disabled for services that need the same backend for both protocols. |
+| `keep_udp_sessions` | `false` | When a higher-priority target recovers, keep healthy UDP sessions on their current backup until they end. New sessions use the recovered target. |
+| `udp_trial` | `false` | For UDP-only or independent UDP health, allow one new session per failed target per cooldown to test recovery using real traffic. A response is required before failback. Without trials, cooldown expiry makes the target eligible immediately. |
+
+For example, this rule starts a backup attempt after 500 ms, keeps healthy UDP sessions on failback, and tracks each protocol independently.
+
+```json
+{
+  "listen": "0.0.0.0:8080",
+  "target": "10.0.0.2:80",
+  "fallback": ["10.0.0.3:80", "10.0.0.4:80"],
+  "fallback_options": {
+    "race_delay_ms": 500,
+    "recovery_successes": 2,
+    "separate_health": true,
+    "keep_udp_sessions": true,
+    "udp_trial": true
+  }
+}
+```
 
 **UDP sessions**: each client address gets its own upstream session, closed after 60 seconds without traffic. Sessions are established in the background, so a slow DNS lookup or dead target never delays other clients; packets arriving meanwhile are queued (up to 32) and sent in order once connected. Each `listen` address keeps at most 4096 concurrent sessions; packets from new clients beyond that are dropped.
 If an established session cannot send immediately, it also queues up to 32 pending sends in order. Further arrivals for that session are dropped while its queue is full. Other clients on the same socket can keep forwarding.
@@ -295,7 +323,7 @@ The config file is checked every 3 seconds; when its content changes (and stays 
 - The new config is fully parsed and validated, and every newly needed port is bound, **before** anything changes. If any step fails (syntax error, invalid field, duplicate listen address, port already in use, …), the reload is rejected with an `ERROR` log line and the running config stays in effect. Fixing the file triggers the next reload automatically.
 - Unchanged rules keep running untouched, including their established connections.
 - Removed or disabled rules stop listening, and their TCP connections and UDP sessions are closed.
-- A changed rule (different `target`, `fallback`, `protocol`, `check_secs`, or owner) is restarted: its existing connections are closed and new ones use the new settings. The listening socket is handed over, not rebound, so the port never goes away.
+- A changed rule (different `target`, `fallback`, `fallback_options`, `protocol`, `check_secs`, or owner) restarts. Its existing connections close and new ones use the new settings. The listening socket is handed over without rebinding.
 - Quota changes (`quota`, `total_quota`) apply immediately and keep used traffic: raising a quota re-enables an exhausted user, lowering it below the used amount stops that user's traffic at once.
 - `accounting` changes apply immediately; a change to the remote settings or to any package list triggers a sync right away.
 - New users start from the usage stored in `state_file` (if any); removed users have their usage flushed to it first.

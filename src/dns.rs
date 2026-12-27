@@ -53,12 +53,15 @@ pub async fn resolve(target: &str) -> io::Result<Vec<SocketAddr>> {
     Ok(addrs)
 }
 
-pub async fn connect_tcp(target: &str) -> io::Result<TcpStream> {
+pub async fn connect_tcp(target: &str, budget: Duration) -> io::Result<TcpStream> {
+    let deadline = tokio::time::Instant::now() + budget;
     if let Ok(addr) = target.parse::<SocketAddr>() {
-        return TcpStream::connect(addr).await;
+        return tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await?;
     }
-    let addrs = resolve(target).await?;
-    connect_addrs(addrs, TcpStream::connect).await
+    let addrs = tokio::time::timeout_at(deadline, resolve(target))
+        .await
+        .map_err(|_| io::Error::other(format!("DNS resolution timed out for {target}")))??;
+    tokio::time::timeout_at(deadline, connect_addrs(addrs, TcpStream::connect)).await?
 }
 
 async fn connect_addrs<F>(

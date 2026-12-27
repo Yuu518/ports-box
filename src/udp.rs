@@ -237,6 +237,8 @@ fn bind_sockets(addr: SocketAddr, _shards: usize) -> io::Result<Vec<UdpSocket>> 
 struct Session {
     upstream: Endpoint,
     target: SocketAddr,
+    alternatives: Vec<SocketAddr>,
+    trial: Option<Instant>,
     /// Which pool target this session is connected to; the session ends
     /// when that target stops being the active one.
     target_index: usize,
@@ -272,6 +274,16 @@ struct Relay {
 }
 
 impl Relay {
+    fn failed(&self, session: &Session, error: &io::Error) {
+        self.pool.udp_failed(
+            session.target_index,
+            session.target,
+            &session.alternatives,
+            session.last_active.load(Ordering::Relaxed),
+            error,
+        );
+    }
+
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
@@ -326,7 +338,7 @@ impl Relay {
                             }
                             Err(e) => {
                                 debug!(user = %self.quota.name, %peer, "udp send failed: {e}");
-                                self.pool.mark_down(session.target_index);
+                                self.failed(session, &e);
                                 session.writable.notify_one();
                                 slot.remove();
                             }
@@ -383,7 +395,7 @@ impl Relay {
                     // An ICMP unreachable surfaces here on connected sockets: treat
                     // it as the target being down and shed the session so the next
                     // packet reopens against the new active target.
-                    self.pool.mark_down(session.target_index);
+                    self.failed(session, &e);
                     return Err(e);
                 }
             }
@@ -488,7 +500,7 @@ async fn open_session(relay: Arc<Relay>, peer: SocketAddr) {
         let mut active = relay.pool.subscribe();
         tokio::select! {
             biased;
-            _ = active_moved(&mut active, session.target_index) => {
+            _ = active_moved(&mut active, &relay.pool, session) => {
                 debug!(user = %relay.quota.name, %peer, "udp session ended: active target changed");
             }
             _ = relay_idle(&relay, session) => {}
@@ -534,49 +546,70 @@ async fn relay_idle(relay: &Relay, session: &Session) {
 async fn connect_active(relay: &Relay) -> io::Result<Session> {
     let pool = &relay.pool;
     let mut last_err = None;
-    for _ in 0..pool.len() {
-        let (i, target) = pool.pick();
-        match timeout(CONNECT_TIMEOUT, connect_upstream(&target)).await {
-            Ok(Ok((upstream, target))) => {
+    let (selected, trial) = pool.udp_candidate();
+    let candidates = std::iter::once(selected)
+        .chain((0..pool.len()).filter(|&i| i != selected && pool.is_healthy(i)));
+    for i in candidates {
+        let target = &pool.targets()[i];
+        let attempt = pool.attempt(i);
+        let result = timeout(CONNECT_TIMEOUT, connect_upstream(pool, i))
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("session setup timed out")));
+        match result {
+            Ok((upstream, target, alternatives)) => {
                 return Ok(Session {
                     upstream,
                     target,
+                    alternatives,
+                    trial: trial.filter(|_| i == selected),
                     target_index: i,
                     last_active: AtomicU64::new(relay.now_ms()),
                     writable: Notify::new(),
                 });
             }
-            Ok(Err(e)) => {
+            Err(error) => {
+                pool.failed(i, attempt, &error);
                 last_err = Some(io::Error::new(
-                    e.kind(),
-                    format!("session to {target} failed: {e}"),
+                    error.kind(),
+                    format!("session to {target} failed: {error}"),
                 ));
             }
-            Err(_) => {
-                last_err = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("session to {target} timed out"),
-                ));
-            }
-        }
-        pool.mark_down(i);
-        if pool.pick().0 == i {
-            break; // everything is down; no point cycling
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("no targets")))
 }
 
-async fn connect_upstream(target: &str) -> io::Result<(Endpoint, SocketAddr)> {
-    let target_addr = crate::dns::resolve(target).await?[0];
-    let local: SocketAddr = if target_addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let upstream = UdpSocket::bind(local).await?;
-    upstream.connect(target_addr).await?;
-    Ok((Endpoint::new(upstream, true)?, target_addr))
+async fn connect_upstream(
+    pool: &TargetPool,
+    i: usize,
+) -> io::Result<(Endpoint, SocketAddr, Vec<SocketAddr>)> {
+    let mut addresses = crate::dns::resolve(&pool.targets()[i]).await?;
+    pool.udp_addresses(i, &mut addresses);
+    let mut last_err = None;
+    for (offset, target) in addresses.iter().copied().enumerate() {
+        let local = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let result = async {
+            let upstream = UdpSocket::bind(local).await?;
+            upstream.connect(target).await?;
+            Endpoint::new(upstream, true)
+        }
+        .await;
+        match result {
+            Ok(upstream) => {
+                addresses.drain(..=offset);
+                if addresses.is_empty() {
+                    addresses = Vec::new();
+                }
+                return Ok((upstream, target, addresses));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("no addresses")))
 }
 
 /// Copies upstream replies back to the client, counting them as download
@@ -589,22 +622,18 @@ async fn relay_downstream(relay: &Relay, session: &Session, peer: SocketAddr) {
         match session.upstream.recv_one().await {
             Err(e) => {
                 debug!(user = %quota.name, %peer, "udp session closed: {e}");
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::HostUnreachable
-                        | io::ErrorKind::NetworkUnreachable
-                ) {
-                    relay.pool.mark_down(session.target_index);
-                }
+                relay.failed(session, &e);
                 break;
             }
             Ok((storage, RecvMeta { len, stride, .. })) => {
                 // A reply from upstream is proof the target is alive: the
                 // strongest health signal UDP can produce.
                 let now = relay.now_ms();
-                relay.pool.confirm_at(session.target_index, now);
+                relay.pool.confirm_at(
+                    session.target_index,
+                    now,
+                    session.trial.is_some_and(|end| end > Instant::now()),
+                );
                 if !quota.try_consume_at(len as u64, Direction::Download, clock::hour_at(now)) {
                     break;
                 }
@@ -621,12 +650,32 @@ async fn relay_downstream(relay: &Relay, session: &Session, peer: SocketAddr) {
 
 /// Resolves once the pool's active target differs from `index`; pends
 /// forever otherwise. Cancel-safe: it compares values, not change events.
-async fn active_moved(rx: &mut watch::Receiver<usize>, index: usize) {
+async fn active_moved(rx: &mut watch::Receiver<usize>, pool: &TargetPool, session: &Session) {
+    let index = session.target_index;
+    let mut trial = session.trial;
+    let mut initial = true;
     loop {
-        if *rx.borrow_and_update() != index {
+        let active = *rx.borrow_and_update();
+        if pool.is_healthy(index) {
+            trial = None;
+        }
+        if active != index
+            && trial.is_none()
+            && !(pool.is_healthy(index)
+                && (initial || pool.options.keep_udp_sessions && active < index))
+        {
             return;
         }
-        if rx.changed().await.is_err() {
+        initial = false;
+        let changed = if let Some(end) = trial {
+            let Ok(changed) = tokio::time::timeout_at(end, rx.changed()).await else {
+                return;
+            };
+            changed
+        } else {
+            rx.changed().await
+        };
+        if changed.is_err() {
             std::future::pending::<()>().await;
         }
     }
@@ -874,6 +923,34 @@ mod tests {
         for i in 0..5u8 {
             assert_eq!(recv(&client).await, Some(vec![i]));
         }
+    }
+
+    #[tokio::test]
+    async fn trial_recovers_primary_without_moving_existing_backup_sessions() {
+        let options = crate::config::FallbackOptions {
+            udp_trial: true,
+            keep_udp_sessions: true,
+            ..Default::default()
+        };
+        let pool = TargetPool::configured(
+            "a".into(),
+            vec![tagged_echo(b"a").await, tagged_echo(b"b").await],
+            Some(Duration::from_millis(200)),
+            options,
+        );
+        let addr = forwarder(pool.clone(), unlimited(), MAX_SESSIONS).await;
+        pool.mark_down(0);
+        let first = client(addr).await;
+        first.send(b"1").await.unwrap();
+        assert_eq!(recv(&first).await.as_deref(), Some(&b"b1"[..]));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(pool.pick().0, 1);
+        let trial = client(addr).await;
+        trial.send(b"2").await.unwrap();
+        assert_eq!(recv(&trial).await.as_deref(), Some(&b"a2"[..]));
+        assert_eq!(pool.pick().0, 0);
+        first.send(b"3").await.unwrap();
+        assert_eq!(recv(&first).await.as_deref(), Some(&b"b3"[..]));
     }
 
     #[tokio::test]

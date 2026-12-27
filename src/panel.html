@@ -122,6 +122,15 @@ button, input, select { font: inherit; color: inherit; }
 .target.dead .dot { border-color: var(--down); background: linear-gradient(45deg, transparent 42%, var(--down) 42% 58%, transparent 58%); }
 .target .state { font-size: 0.82rem; font-weight: 400; color: var(--muted); }
 .target.dead .state { color: var(--down); }
+.health { font-size: 0.82rem; color: var(--muted); margin-top: 0.25rem; }
+.health summary, .policy summary { cursor: pointer; color: var(--ink); }
+.health dl { display: grid; grid-template-columns: auto 1fr; gap: 0.2rem 0.8rem; margin: 0.5rem 0; }
+.health dd { margin: 0; }
+.health dt:first-child { grid-column: 1 / -1; color: var(--ink); }
+.policy { grid-column: 1 / -1; font-size: 0.85rem; }
+.policy .form-row { align-items: center; padding: 0.65rem 0; }
+.policy input[type=number] { max-width: 9rem; }
+.policy input[type=checkbox] { accent-color: var(--live); }
 .label { color: var(--muted); font-size: 0.85rem; text-align: right; overflow-wrap: anywhere; }
 .empty { color: var(--muted); padding: 2rem 0; }
 
@@ -289,6 +298,22 @@ const TEXT = {
   target: ["Target", "目标"],
   fallback: ["Fallback targets", "备用目标"],
   fallbackPlaceholder: ["comma separated", "逗号分隔"],
+  fallbackOptions: ["Fallback settings", "故障切换设置"],
+  raceDelay: ["TCP stagger delay (ms)", "TCP 并发间隔（毫秒）"],
+  serial: ["Sequential", "按顺序连接"],
+  recoveries: ["Successes to recover", "恢复所需连续成功次数"],
+  adaptive: ["Automatic", "自动"],
+  separateHealth: ["Separate TCP and UDP health", "TCP 与 UDP 独立判断"],
+  keepSessions: ["Keep healthy UDP sessions on failback", "回切时保留正常 UDP 会话"],
+  trial: ["Try UDP recovery on a new session", "用新会话试用 UDP 恢复"],
+  trialHint: ["UDP trials apply to UDP-only rules or separate UDP health. Leave TCP delay empty for strict priority.", "UDP 试用仅适用于纯 UDP 规则或独立健康判断。TCP 间隔留空时严格按优先级连接。"],
+  switches: ["Switches", "累计切换"],
+  health: ["Target health", "目标健康"],
+  dialTime: ["Last TCP connect", "最近 TCP 建连耗时"],
+  lastSuccess: ["Last success", "最近成功"],
+  lastError: ["Last error", "最近失败原因"],
+  failures: ["Consecutive failures", "连续失败"],
+  nextCheck: ["Next check / retry", "下次检查或重试"],
   tag: ["Tag", "标签"],
   check: ["Check, s", "检查间隔(秒)"],
   addRule: ["Add rule", "添加规则"],
@@ -802,7 +827,33 @@ function userView(user) {
       : h("p", { class: "empty" }, t("noRules")));
 }
 
+const openHealth = new Set();
+
+function healthView(rule) {
+  const key = rule.protocol + "/" + rule.listen;
+  return h("details", {
+    class: "health", open: openHealth.has(key),
+    ontoggle: (event) => {
+      const el = event.currentTarget;
+      if (!el.isConnected) return;
+      if (el.open) openHealth.add(key);
+      else openHealth.delete(key);
+    },
+  }, h("summary", null, t("health"), " · ", t("switches"), " ", String(rule.switches)),
+  rule.targets.map(({ addr, health }) => health && h("dl", null,
+    h("dt", { class: "mono" }, addr),
+    rule.protocol !== "udp" && [h("dt", null, t("dialTime")), h("dd", null, health.latency_ms == null ? "—" : health.latency_ms + " ms")],
+    h("dt", null, t("lastSuccess")), h("dd", null, health.last_success == null ? "—" : when(health.last_success)),
+    h("dt", null, t("failures")), h("dd", null, String(health.failures)),
+    h("dt", null, t("lastError")), h("dd", null, health.last_error || "—"),
+    h("dt", null, t("nextCheck")), h("dd", null, health.next_check_ms == null ? "—" : Math.ceil(health.next_check_ms / 1000) + " s"))));
+}
+
 function routeView(rule) {
+  if (rule.udp) return [
+    routeView({ ...rule, protocol: "tcp", udp: null }),
+    routeView({ ...rule, ...rule.udp, protocol: "udp", udp: null }),
+  ];
   const active = rule.targets.findIndex((target) => target.active);
   const state = !rule.enabled ? " off"
     : active >= 0 && !rule.targets[active].healthy ? " down"
@@ -811,14 +862,14 @@ function routeView(rule) {
     h("span", { class: "proto" }, rule.protocol === "both" ? "tcp+udp" : rule.protocol),
     h("span", { class: "mono" }, rule.listen),
     h("span", { class: "wire", "aria-hidden": "true" }),
-    h("ul", { class: "targets" }, rule.targets.map((target) => {
+    h("div", { class: "targets" }, h("ul", { class: "targets" }, rule.targets.map((target) => {
       const kind = !rule.enabled ? "" : !target.healthy ? " dead" : target.active ? " active" : "";
       const word = !rule.enabled ? "" : !target.healthy ? t("dead") : target.active ? t("inUse") : t("standby");
       return h("li", { class: "target" + kind },
         h("i", { class: "dot" }),
         h("span", { class: "mono" }, target.addr),
         rule.targets.length > 1 || kind === " dead" ? h("span", { class: "state" }, word) : null);
-    })),
+    })), rule.enabled && rule.targets.length > 1 && healthView(rule)),
     h("span", { class: "label" }, rule.enabled ? rule.tag : [rule.tag, t("off")].filter(Boolean).join(", ")));
 }
 
@@ -988,6 +1039,7 @@ function toDraft(config) {
         fallback: (rule.fallback || []).join(", "),
         protocol: rule.protocol || "both",
         check_secs: String(rule.check_secs ?? 10),
+        fallback_options: fallbackDraft(rule.fallback_options),
         tag: rule.tag || "",
         enabled: rule.enabled !== false,
       })),
@@ -1038,6 +1090,11 @@ function fromDraft() {
           enabled: rule.enabled,
         };
         if (rule.tag.trim()) out.tag = rule.tag.trim();
+        const options = {};
+        for (const [key, value] of Object.entries(rule.fallback_options)) {
+          if (value) options[key] = typeof value === "boolean" ? value : Number(value);
+        }
+        if (Object.keys(options).length) out.fallback_options = options;
         return out;
       }),
     })),
@@ -1126,6 +1183,32 @@ function choice(label, object, key, options) {
   return h("label", { class: "field" }, h("span", null, label), select);
 }
 
+function fallbackDraft(options = {}) {
+  return {
+    race_delay_ms: String(options.race_delay_ms ?? ""),
+    recovery_successes: String(options.recovery_successes ?? ""),
+    separate_health: !!options.separate_health,
+    keep_udp_sessions: !!options.keep_udp_sessions,
+    udp_trial: !!options.udp_trial,
+  };
+}
+
+function fallbackEditor(options) {
+  const toggle = (key, label) => h("label", null, h("input", {
+    type: "checkbox", checked: options[key],
+    onchange: (event) => { options[key] = event.target.checked; touch(); },
+  }), " ", t(label));
+  return h("details", { class: "policy" },
+    h("summary", null, t("fallbackOptions")),
+    h("div", { class: "form-row" },
+      field(t("raceDelay"), options, "race_delay_ms", { type: "number", min: "1", max: "65535", placeholder: t("serial") }),
+      field(t("recoveries"), options, "recovery_successes", { type: "number", min: "1", max: "255", placeholder: t("adaptive") }),
+      toggle("separate_health", "separateHealth"),
+      toggle("keep_udp_sessions", "keepSessions"),
+      toggle("udp_trial", "trial")),
+    h("span", { class: "muted" }, t("trialHint")));
+}
+
 function ruleEditor(user, rule) {
   const enabled = h("input", {
     type: "checkbox", checked: rule.enabled,
@@ -1144,11 +1227,12 @@ function ruleEditor(user, rule) {
     field(t("fallback"), rule, "fallback", { class: "mono", placeholder: t("fallbackPlaceholder") }),
     field(t("tag"), rule, "tag", { placeholder: t("none") }),
     field(t("check"), rule, "check_secs", { type: "number", min: "1" }),
-    h("button", { class: "quiet", type: "button", onclick: remove }, t("removeRule")));
+    h("button", { class: "quiet", type: "button", onclick: remove }, t("removeRule")),
+    fallbackEditor(rule.fallback_options));
 }
 
 function blankRule() {
-  return { listen: "", target: "", fallback: "", protocol: "both", check_secs: "10", tag: "", enabled: true };
+  return { listen: "", target: "", fallback: "", fallback_options: fallbackDraft(), protocol: "both", check_secs: "10", tag: "", enabled: true };
 }
 
 function packageRows(selected, owner) {

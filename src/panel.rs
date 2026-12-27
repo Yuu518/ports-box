@@ -23,6 +23,7 @@ use crate::api::{UserUsage, token_matches};
 use crate::config::{
     Accounting, ByteSize, Config, PanelConfig, Protocol, RemoteConfig, Rule, UserConfig,
 };
+use crate::pool::{HealthStatus, TargetPool};
 use crate::provider;
 use crate::quota::clock;
 use crate::runtime::{PoolMap, UserSet};
@@ -218,6 +219,15 @@ struct RuleStatus {
     tag: Option<String>,
     enabled: bool,
     targets: Vec<TargetStatus>,
+    switches: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp: Option<UdpStatus>,
+}
+
+#[derive(Serialize)]
+struct UdpStatus {
+    targets: Vec<TargetStatus>,
+    switches: u64,
 }
 
 #[derive(Serialize)]
@@ -225,6 +235,8 @@ struct TargetStatus {
     addr: String,
     healthy: bool,
     active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<HealthStatus>,
 }
 
 #[derive(Serialize)]
@@ -413,29 +425,33 @@ async fn logout(State(state): State<PanelState>, headers: HeaderMap) -> Response
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn target_status(pool: &TargetPool) -> Vec<TargetStatus> {
+    let active = pool.pick().0;
+    pool.targets()
+        .iter()
+        .enumerate()
+        .map(|(i, addr)| TargetStatus {
+            addr: addr.to_string(),
+            healthy: pool.is_healthy(i),
+            active: i == active,
+            health: Some(pool.status(i)),
+        })
+        .collect()
+}
+
 fn rule_status(rule: &Rule, pools: &PoolMap) -> RuleStatus {
     let pool = pools
         .get(&(rule.listen, rule.protocol))
         .filter(|_| rule.enabled);
     let targets = match pool {
-        Some(pool) => {
-            let active = pool.pick().0;
-            pool.targets()
-                .iter()
-                .enumerate()
-                .map(|(i, addr)| TargetStatus {
-                    addr: addr.to_string(),
-                    healthy: pool.is_healthy(i),
-                    active: i == active,
-                })
-                .collect()
-        }
+        Some(pool) => target_status(pool),
         None => std::iter::once(&rule.target)
             .chain(&rule.fallback)
             .map(|addr| TargetStatus {
                 addr: addr.clone(),
                 healthy: true,
                 active: false,
+                health: None,
             })
             .collect(),
     };
@@ -445,6 +461,18 @@ fn rule_status(rule: &Rule, pools: &PoolMap) -> RuleStatus {
         tag: rule.tag.clone(),
         enabled: rule.enabled,
         targets,
+        switches: pool.map_or(0, |pool| pool.switches()),
+        udp: pools
+            .get(&(rule.listen, Protocol::Udp))
+            .filter(|_| {
+                rule.enabled
+                    && rule.protocol == Protocol::Both
+                    && rule.fallback_options.separate_health
+            })
+            .map(|pool| UdpStatus {
+                targets: target_status(pool),
+                switches: pool.switches(),
+            }),
     }
 }
 
@@ -1020,6 +1048,22 @@ mod tests {
         assert_eq!(accounting["remaining"], 42);
         assert_eq!(accounting["mode"], "offline");
         assert!(accounting.get("entries").is_none());
+        let targets = body["users"][0]["rules"][0]["targets"]
+            .as_array_mut()
+            .unwrap();
+        let failed = targets[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("health")
+            .unwrap();
+        assert_eq!(failed["failures"], 1);
+        assert!(failed["last_error"].is_string());
+        let backup = targets[1]
+            .as_object_mut()
+            .unwrap()
+            .remove("health")
+            .unwrap();
+        assert_eq!(backup["failures"], 0);
         assert_eq!(
             body,
             json!({"can_sign_out": true, "single_user": false, "users": [{
@@ -1034,11 +1078,11 @@ mod tests {
                 "download_bytes": 200,
                 "exhausted": false,
                 "rules": [
-                    {"listen": "127.0.0.1:1", "protocol": "tcp", "tag": "web", "enabled": true, "targets": [
+                    {"listen": "127.0.0.1:1", "protocol": "tcp", "tag": "web", "enabled": true, "switches": 1, "targets": [
                         {"addr": "p:1", "healthy": false, "active": false},
                         {"addr": "f:1", "healthy": true, "active": true}
                     ]},
-                    {"listen": "127.0.0.1:2", "protocol": "both", "tag": null, "enabled": false, "targets": [
+                    {"listen": "127.0.0.1:2", "protocol": "both", "tag": null, "enabled": false, "switches": 0, "targets": [
                         {"addr": "q:1", "healthy": true, "active": false}
                     ]}
                 ]

@@ -83,31 +83,100 @@ fn is_connection_error(e: &io::Error) -> bool {
 /// Connects to the pool's active target, falling through the priority list
 /// on failure. Gives up once the active index stops moving (all down).
 async fn connect_active(pool: &Arc<TargetPool>) -> io::Result<TcpStream> {
+    connect_with(pool, |target| async move {
+        crate::dns::connect_tcp(&target, CONNECT_TIMEOUT).await
+    })
+    .await
+}
+
+async fn connect_with<F>(
+    pool: &Arc<TargetPool>,
+    connect: impl Fn(Arc<str>) -> F,
+) -> io::Result<TcpStream>
+where
+    F: Future<Output = io::Result<TcpStream>> + Send + 'static,
+{
+    if pool.len() > 1 && pool.all_down() {
+        let mut active = pool.subscribe();
+        let recovered = active.wait_for(|&i| pool.is_healthy(i));
+        if let Ok(mut last) = pool.retry.try_lock()
+            && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            *last = Some(tokio::time::Instant::now());
+            let attempt = pool.attempt(0);
+            tokio::select! {
+                biased;
+                _ = recovered => {}
+                result = connect(pool.targets()[0].clone()) => match result {
+                    Ok(stream) => {
+                        pool.connected(0, attempt);
+                        return Ok(stream);
+                    }
+                    Err(error) => {
+                        pool.failed(0, attempt, &error);
+                        if pool.all_down() {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        } else {
+            timeout(CONNECT_TIMEOUT, recovered)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
+                .map_err(|_| io::ErrorKind::Interrupted)?;
+        }
+    }
+    let mut candidates = (0..pool.len())
+        .filter(|&i| pool.len() == 1 || pool.is_healthy(i))
+        .peekable();
+    let delay = pool
+        .options
+        .race_delay_ms
+        .map(|ms| Duration::from_millis(ms.get().into()));
+    let mut pending = tokio::task::JoinSet::new();
     let mut last_err = None;
-    for _ in 0..pool.len() {
-        let (i, target) = pool.pick();
-        // The timeout covers DNS resolution plus the connect itself.
-        match timeout(CONNECT_TIMEOUT, crate::dns::connect_tcp(&target)).await {
-            Ok(Ok(stream)) => {
-                pool.confirm(i);
-                return Ok(stream);
-            }
-            Ok(Err(e)) => {
-                last_err = Some(io::Error::new(
-                    e.kind(),
-                    format!("connect to {target} failed: {e}"),
-                ));
-            }
-            Err(_) => {
-                last_err = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("connect to {target} timed out"),
-                ));
+    loop {
+        let next = candidates.next();
+        let mut ready = None;
+        if let Some(i) = next {
+            let attempt = pool.attempt(i);
+            let target = pool.targets()[i].clone();
+            let dial = connect(target.clone());
+            let task = async move {
+                // The timeout covers DNS resolution plus the connect itself.
+                let result = dial.await;
+                (i, attempt, target, result)
+            };
+            if pending.is_empty() && (delay.is_none() || candidates.peek().is_none()) {
+                ready = Some(task.await);
+            } else {
+                pending.spawn(task);
             }
         }
-        pool.mark_down(i);
-        if pool.pick().0 == i {
-            break; // everything is down; no point cycling
+        let (i, attempt, target, result) = if let Some(result) = ready {
+            result
+        } else if pending.is_empty() {
+            break;
+        } else {
+            tokio::select! {
+                biased;
+                Some(joined) = pending.join_next() => joined.map_err(io::Error::other)?,
+                _ = tokio::time::sleep(delay.unwrap_or_default()), if candidates.peek().is_some() => continue,
+            }
+        };
+        match result {
+            Ok(stream) => {
+                pool.connected(i, attempt);
+                return Ok(stream);
+            }
+            Err(error) => {
+                pool.failed(i, attempt, &error);
+                last_err = Some(io::Error::new(
+                    error.kind(),
+                    format!("connect to {target} failed: {error}"),
+                ));
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("no targets")))
@@ -356,6 +425,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_fallback_cancels_slow_primary_without_marking_it_down() {
+        let backup = echo_server().await;
+        let options = crate::config::FallbackOptions {
+            race_delay_ms: std::num::NonZeroU16::new(30),
+            ..Default::default()
+        };
+        let pool = TargetPool::configured("a".into(), vec!["slow".into(), backup], None, options);
+        let started = tokio::time::Instant::now();
+        let stream = connect_with(&pool, |target| async move {
+            if &*target == "slow" {
+                std::future::pending().await
+            } else {
+                crate::dns::connect_tcp(&target, CONNECT_TIMEOUT).await
+            }
+        });
+        let mut stream = timeout(Duration::from_secs(2), stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(pool.is_healthy(0));
+        assert_eq!(pool.pick().0, 0);
+        roundtrip(&mut stream, b"ping").await;
+    }
+
+    #[tokio::test]
     async fn fails_over_to_fallback_target() {
         let quota = Arc::new(UserQuota::new(
             "a".into(),
@@ -431,6 +526,45 @@ mod tests {
 
         assert!(SockRef::from(&stream).keepalive().unwrap());
         accept.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients_share_recovery_when_all_targets_are_down() {
+        let backup = echo_server().await;
+        let pool = TargetPool::new("a".into(), vec!["slow".into(), backup], None);
+        pool.mark_down(0);
+        pool.mark_down(1);
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let pool = pool.clone();
+            let count = count.clone();
+            clients.spawn(async move {
+                connect_with(&pool, |target| {
+                    let count = count.clone();
+                    async move {
+                        if &*target == "slow" {
+                            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            std::future::pending().await
+                        } else {
+                            crate::dns::connect_tcp(&target, CONNECT_TIMEOUT).await
+                        }
+                    }
+                })
+                .await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        pool.confirm(1);
+        timeout(Duration::from_secs(2), async {
+            while let Some(stream) = clients.join_next().await {
+                let mut stream = stream.unwrap().unwrap();
+                roundtrip(&mut stream, b"recovered").await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
