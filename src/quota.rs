@@ -13,15 +13,49 @@ pub enum Direction {
 
 /// Local wall-clock time used for billing-period boundaries.
 pub(crate) mod clock {
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::{Once, OnceLock};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     /// Local-timezone offset in seconds, cached so the hot path never asks
     /// the OS for it. Refreshed at startup and on every hourly settlement,
     /// which bounds DST drift to a single transition hour.
     static TZ_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
     static INIT: Once = Once::new();
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static HOUR: AtomicI64 = AtomicI64::new(0);
+    static VALID_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn epoch() -> Instant {
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    pub(crate) fn now_ms() -> u64 {
+        epoch().elapsed().as_millis() as u64
+    }
+
+    pub(crate) fn hour_at(ms: u64) -> i64 {
+        if ms < VALID_UNTIL.load(Ordering::Acquire) {
+            HOUR.load(Ordering::Relaxed)
+        } else {
+            current_hour_id()
+        }
+    }
+
+    pub(crate) async fn run() {
+        loop {
+            let start = now_ms();
+            INIT.call_once(refresh_offset);
+            let unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let local = unix.as_secs() as i64 + TZ_OFFSET_SECS.load(Ordering::Relaxed);
+            let left = (3600 - local.rem_euclid(3600)) as u64 * 1000 - unix.subsec_millis() as u64;
+            HOUR.store(local.div_euclid(3600), Ordering::Relaxed);
+            VALID_UNTIL.store(start + left.min(2000) - 1, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(left.min(1000))).await;
+        }
+    }
 
     pub(super) fn refresh_offset() {
         let offset = chrono::Local::now().offset().local_minus_utc();
@@ -63,6 +97,23 @@ pub struct SavedUsage {
 
 const NO_LIMIT: u64 = u64::MAX;
 
+#[repr(align(64))]
+struct Counters {
+    /// Lifetime totals, reported raw by the /sub endpoint.
+    total: AtomicU64,
+    /// Bytes moved during the hour identified by `bucket_hour`.
+    hour: AtomicU64,
+}
+
+impl Counters {
+    fn new(total: u64, hour: u64) -> Self {
+        Self {
+            total: AtomicU64::new(total),
+            hour: AtomicU64::new(hour),
+        }
+    }
+}
+
 /// Per-user traffic quota, shared by every rule of that user.
 ///
 /// Billing follows the carrier model: each local wall-clock hour is one
@@ -77,14 +128,10 @@ pub struct UserQuota {
     pub name: String,
     /// `NO_LIMIT` means unlimited: usage is still tracked, never enforced.
     limit: AtomicU64,
-    /// Lifetime totals, reported raw by the /sub endpoint.
-    total_upload: AtomicU64,
-    total_download: AtomicU64,
+    upload: Counters,
+    download: Counters,
     /// Sum of max(upload, download) over all completed hours.
     settled: AtomicU64,
-    /// Bytes moved during the hour identified by `bucket_hour`.
-    hour_upload: AtomicU64,
-    hour_download: AtomicU64,
     bucket_hour: AtomicI64,
     metering: AtomicU8,
     /// Serializes rollover and snapshotting; never held across an await.
@@ -149,11 +196,9 @@ impl UserQuota {
         Self {
             name,
             limit: AtomicU64::new(limit.unwrap_or(NO_LIMIT)),
-            total_upload: AtomicU64::new(saved.upload),
-            total_download: AtomicU64::new(saved.download),
+            upload: Counters::new(saved.upload, hour_up),
+            download: Counters::new(saved.download, hour_down),
             settled: AtomicU64::new(settled),
-            hour_upload: AtomicU64::new(hour_up),
-            hour_download: AtomicU64::new(hour_down),
             bucket_hour: AtomicI64::new(now_hour),
             metering: AtomicU8::new(metering_code(metering)),
             settle_lock: Mutex::new(()),
@@ -165,7 +210,7 @@ impl UserQuota {
     /// Records `n` transferred bytes. Returns `false` if the quota is (now)
     /// exhausted, in which case all of this user's traffic must stop.
     pub fn try_consume(&self, n: u64, direction: Direction) -> bool {
-        self.try_consume_at(n, direction, clock::current_hour_id())
+        self.try_consume_at(n, direction, clock::hour_at(clock::now_ms()))
     }
 
     /// `try_consume` with the hour injected; pub(crate) so tests control
@@ -175,18 +220,17 @@ impl UserQuota {
             return false;
         }
         self.roll_over_at(now_hour);
-        let (total, bucket) = match direction {
-            Direction::Upload => (&self.total_upload, &self.hour_upload),
-            Direction::Download => (&self.total_download, &self.hour_download),
+        let counters = match direction {
+            Direction::Upload => &self.upload,
+            Direction::Download => &self.download,
         };
-        total.fetch_add(n, Ordering::Relaxed);
-        bucket.fetch_add(n, Ordering::Relaxed);
+        counters.total.fetch_add(n, Ordering::Relaxed);
+        counters.hour.fetch_add(n, Ordering::SeqCst);
         if let Some(limit) = self.limit()
             && self.used() >= limit
         {
-            self.exhausted_flag.store(true, Ordering::Relaxed);
-            self.exhausted.send_replace(true);
-            return false;
+            let _guard = self.settle_lock.lock().unwrap();
+            return !self.refresh_exhaustion();
         }
         true
     }
@@ -202,15 +246,16 @@ impl UserQuota {
     /// promptly the rollover happens.
     fn settle_to(&self, now_hour: i64) {
         let _guard = self.settle_lock.lock().unwrap();
-        if self.bucket_hour.load(Ordering::Relaxed) == now_hour {
+        let current = self.bucket_hour.load(Ordering::Relaxed);
+        if current == now_hour || (now_hour < current && clock::current_hour_id() != now_hour) {
             return; // another task already rolled over
         }
         // Empty the buckets before bumping `settled` so a `used()` that
         // sees the new sum (Acquire) cannot also see the old buckets and
         // double-count. Writes racing with the swaps migrate at most one
         // buffer into the new hour; bytes are never lost.
-        let up = self.hour_upload.swap(0, Ordering::Relaxed);
-        let down = self.hour_download.swap(0, Ordering::Relaxed);
+        let up = self.upload.hour.swap(0, Ordering::Relaxed);
+        let down = self.download.hour.swap(0, Ordering::Relaxed);
         self.settled
             .fetch_add(self.metering().bill(up, down), Ordering::Release);
         self.bucket_hour.store(now_hour, Ordering::Relaxed);
@@ -218,31 +263,36 @@ impl UserQuota {
     }
 
     pub fn limit(&self) -> Option<u64> {
-        Some(self.limit.load(Ordering::Relaxed)).filter(|&l| l != NO_LIMIT)
+        Some(self.limit.load(Ordering::SeqCst)).filter(|&l| l != NO_LIMIT)
     }
 
     pub fn metering(&self) -> Metering {
-        metering_from(self.metering.load(Ordering::Relaxed))
+        metering_from(self.metering.load(Ordering::SeqCst))
     }
 
     pub fn set_metering(&self, metering: Metering) {
+        let _guard = self.settle_lock.lock().unwrap();
         self.metering
-            .store(metering_code(metering), Ordering::Relaxed);
-        if let Some(limit) = self.limit() {
-            self.set_limit(Some(limit));
-        }
+            .store(metering_code(metering), Ordering::SeqCst);
+        self.refresh_exhaustion();
     }
 
     pub fn set_limit(&self, limit: Option<u64>) {
+        let _guard = self.settle_lock.lock().unwrap();
         self.limit
-            .store(limit.unwrap_or(NO_LIMIT), Ordering::Relaxed);
-        let exhausted = limit.is_some_and(|l| self.used() >= l);
+            .store(limit.unwrap_or(NO_LIMIT), Ordering::SeqCst);
+        self.refresh_exhaustion();
+    }
+
+    fn refresh_exhaustion(&self) -> bool {
+        let exhausted = self.limit().is_some_and(|l| self.used() >= l);
         self.exhausted_flag.store(exhausted, Ordering::Relaxed);
         self.exhausted.send_if_modified(|current| {
             let changed = *current != exhausted;
             *current = exhausted;
             changed
         });
+        exhausted
     }
 
     pub fn is_exhausted(&self) -> bool {
@@ -254,17 +304,17 @@ impl UserQuota {
     }
 
     pub fn upload(&self) -> u64 {
-        self.total_upload.load(Ordering::Relaxed)
+        self.upload.total.load(Ordering::Relaxed)
     }
 
     pub fn download(&self) -> u64 {
-        self.total_download.load(Ordering::Relaxed)
+        self.download.total.load(Ordering::Relaxed)
     }
 
     pub fn hour_used(&self) -> u64 {
         self.metering().bill(
-            self.hour_upload.load(Ordering::Relaxed),
-            self.hour_download.load(Ordering::Relaxed),
+            self.upload.hour.load(Ordering::SeqCst),
+            self.download.hour.load(Ordering::SeqCst),
         )
     }
 
@@ -291,8 +341,8 @@ impl UserQuota {
             upload: self.upload(),
             download: self.download(),
             settled: self.settled.load(Ordering::Acquire),
-            hour_upload: self.hour_upload.load(Ordering::Relaxed),
-            hour_download: self.hour_download.load(Ordering::Relaxed),
+            hour_upload: self.upload.hour.load(Ordering::Relaxed),
+            hour_download: self.download.hour.load(Ordering::Relaxed),
             hour_id: self.bucket_hour.load(Ordering::Relaxed),
         }
     }
@@ -405,6 +455,41 @@ mod tests {
         assert_eq!(quota.used(), 90); // 60 settled + 30 current
         // Lifetime totals are unaffected by settlement.
         assert_eq!((quota.upload(), quota.download()), (70, 70));
+    }
+
+    #[test]
+    fn delayed_batch_does_not_reopen_a_settled_hour() {
+        let quota = quota(None);
+        quota.try_consume_at(50, Direction::Upload, H + 1);
+        quota.try_consume_at(20, Direction::Download, H);
+        quota.try_consume_at(30, Direction::Download, H + 1);
+        assert_eq!(quota.used(), 50);
+        assert_eq!(quota.hour_used(), 50);
+    }
+
+    #[test]
+    fn raising_limit_while_consuming_keeps_notifications_consistent() {
+        let quota = quota(None);
+        let barrier = std::sync::Barrier::new(2);
+        let rx = quota.subscribe();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    barrier.wait();
+                    quota.try_consume_at(1, Direction::Upload, H);
+                    barrier.wait();
+                }
+            });
+            let mut consistent = true;
+            for _ in 0..1000 {
+                quota.set_limit(Some(quota.used() + 1));
+                barrier.wait();
+                quota.set_limit(None);
+                barrier.wait();
+                consistent &= !quota.is_exhausted() && !*rx.borrow();
+            }
+            assert!(consistent);
+        });
     }
 
     #[test]

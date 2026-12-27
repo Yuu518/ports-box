@@ -179,22 +179,24 @@ impl Runtime {
             if self.rules.contains_key(&spec) {
                 continue;
             }
-            let tcp = match (spec.protocol.tcp(), spare_tcp.remove(&spec.listen)) {
-                (false, _) => None,
-                (true, Some(listener)) => Some(listener),
-                (true, None) => {
-                    Some(Arc::new(TcpListener::bind(spec.listen).await.map_err(
-                        |e| format!("cannot bind tcp {}: {e}", spec.listen),
-                    )?))
-                }
+            let tcp = if !spec.protocol.tcp() {
+                None
+            } else if let Some(listener) = spare_tcp.remove(&spec.listen) {
+                Some(listener)
+            } else {
+                Some(Arc::new(TcpListener::bind(spec.listen).await.map_err(
+                    |e| format!("cannot bind tcp {}: {e}", spec.listen),
+                )?))
             };
-            let udp = match (spec.protocol.udp(), spare_udp.remove(&spec.listen)) {
-                (false, _) => None,
-                (true, Some(socket)) => Some(socket),
-                (true, None) => Some(
+            let udp = if !spec.protocol.udp() {
+                None
+            } else if let Some(socket) = spare_udp.remove(&spec.listen) {
+                Some(socket)
+            } else {
+                Some(
                     udp::bind(spec.listen)
                         .map_err(|e| format!("cannot bind udp {}: {e}", spec.listen))?,
-                ),
+                )
             };
             added.push(PreparedRule { spec, tcp, udp });
         }
@@ -486,6 +488,29 @@ mod tests {
             })
             .collect();
         parse(&format!(r#"{{"rules": [{}]}}"#, rules.join(",")))
+    }
+
+    #[tokio::test]
+    async fn split_protocols_reuse_both_listeners_in_either_order() {
+        for (first, second) in [("udp", "tcp"), ("tcp", "udp")] {
+            let port = free_port();
+            let mut runtime = Runtime::new(None, Arc::default());
+            let rule = |protocol: &str| {
+                format!(
+                    r#"{{"listen":"127.0.0.1:{port}","target":"127.0.0.1:1","protocol":"{protocol}"}}"#
+                )
+            };
+            runtime
+                .apply(&parse(&format!(r#"{{"rules":[{}]}}"#, rule("both"))))
+                .await
+                .unwrap();
+            let split = parse(&format!(
+                r#"{{"rules":[{},{}]}}"#,
+                rule(first),
+                rule(second)
+            ));
+            runtime.apply(&split).await.unwrap();
+        }
     }
 
     #[tokio::test]

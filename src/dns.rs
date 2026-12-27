@@ -1,11 +1,13 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use hickory_resolver::config::ResolverConfig;
 use hickory_resolver::name_server::TokioConnectionProvider;
 use hickory_resolver::{Resolver, TokioResolver};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 /// Process-wide resolver built from the host's DNS configuration
@@ -52,8 +54,47 @@ pub async fn resolve(target: &str) -> io::Result<Vec<SocketAddr>> {
 }
 
 pub async fn connect_tcp(target: &str) -> io::Result<TcpStream> {
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return TcpStream::connect(addr).await;
+    }
     let addrs = resolve(target).await?;
-    TcpStream::connect(addrs.as_slice()).await
+    connect_addrs(addrs, TcpStream::connect).await
+}
+
+async fn connect_addrs<F>(
+    mut addrs: Vec<SocketAddr>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<TcpStream>
+where
+    F: Future<Output = io::Result<TcpStream>> + Send + 'static,
+{
+    let first = *addrs
+        .first()
+        .ok_or_else(|| io::Error::other("no addresses"))?;
+    if addrs.len() == 1 {
+        return connect(first).await;
+    }
+    if let Some(i) = addrs.iter().position(|a| a.is_ipv4() != first.is_ipv4()) {
+        addrs[1..=i].rotate_right(1);
+    }
+    let mut pending = JoinSet::new();
+    let mut addrs = addrs.into_iter();
+    loop {
+        if let Some(addr) = addrs.next() {
+            pending.spawn(connect(addr));
+        }
+        tokio::select! {
+            biased;
+            Some(result) = pending.join_next() => {
+                match result.map_err(io::Error::other)? {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) if pending.is_empty() && addrs.len() == 0 => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)), if addrs.len() > 0 => {}
+        }
+    }
 }
 
 /// Splits a `host:port` target. Only validates shape, not resolvability, so
@@ -85,6 +126,25 @@ mod tests {
             resolve("[::1]:80").await.unwrap(),
             vec!["[::1]:80".parse::<SocketAddr>().unwrap()],
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_address_does_not_block_another_family() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+        let stalled = "[::1]:1".parse().unwrap();
+        let attempts = connect_addrs(vec![stalled, stalled, reachable], |addr| async move {
+            if addr.is_ipv6() {
+                std::future::pending().await
+            } else {
+                TcpStream::connect(addr).await
+            }
+        });
+        let stream = tokio::time::timeout(std::time::Duration::from_secs(2), attempts)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), reachable);
     }
 
     #[tokio::test]

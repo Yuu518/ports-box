@@ -124,6 +124,7 @@ fn raise_nofile_limit() {}
 
 async fn run(args: Args) -> Result<(), String> {
     raise_nofile_limit();
+    tokio::spawn(quota::clock::run());
     let raw = std::fs::read_to_string(&args.config)
         .map_err(|e| format!("cannot read config {}: {e}", args.config.display()))?;
     let config = config::parse(&raw, &args.config)?;
@@ -192,7 +193,7 @@ async fn run(args: Args) -> Result<(), String> {
         db.as_ref().map(|(db, _)| db.clone()),
         live.subscribe(),
         runtime.users(),
-        limits,
+        limits.clone(),
         book,
         entries,
     );
@@ -265,6 +266,7 @@ async fn run(args: Args) -> Result<(), String> {
         tokio::select! {
             _ = &mut shutdown => break,
             Some(raw) = reload_rx.recv() => {
+                let _update = limits.update.lock().await;
                 file_raw = raw;
                 if let Some(next) = reload(&mut runtime, &config, &args.config, &file_raw).await {
                     if let Some(path) = &store_path
@@ -277,6 +279,7 @@ async fn run(args: Args) -> Result<(), String> {
                 }
             }
             Some(request) = save_rx.recv() => {
+                let _update = limits.update.lock().await;
                 let result = match &store_path {
                     Some(path) => save(&mut runtime, &live, path, &file_raw, request.edit).await,
                     None => Err(SaveError::Failed("the panel is disabled".into())),

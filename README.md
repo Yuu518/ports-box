@@ -226,9 +226,11 @@ Traffic values can be written as integers (bytes) or strings: `"500MB"`, `"10GB"
 **Fallback behavior**: targets are tried in priority order `target` → `fallback[0]` → `fallback[1]` …, and the first healthy one is used.
 A connection failure (including the 5-second timeout) immediately moves to the next target; once a higher-priority target recovers (detected by health checks), **new** connections automatically switch back — established TCP connections are not interrupted and finish naturally, while UDP sessions are actively terminated so the client's next packet goes back to the primary target. When all targets are down, the primary target keeps being retried.
 Pure `udp` rules cannot be probed (the target may not listen on TCP), so they fall back to a passive mode: a failed target cools down for `check_secs` seconds and is retried by new sessions, making the switch-back granularity roughly equal to that cooldown.
+An explicit UDP refusal or unreachable error also triggers failover. Silence alone does not mark a target down.
 Health checks for all rules run in parallel, with at most 16 probes in flight at once.
 
 **UDP sessions**: each client address gets its own upstream session, closed after 60 seconds without traffic. Sessions are established in the background, so a slow DNS lookup or dead target never delays other clients; packets arriving meanwhile are queued (up to 32) and sent in order once connected. Each `listen` address keeps at most 4096 concurrent sessions; packets from new clients beyond that are dropped.
+If an established session cannot send immediately, it also queues up to 32 pending sends in order. Further arrivals for that session are dropped while its queue is full. Other clients on the same socket can keep forwarding.
 
 ```json
 { "listen": "0.0.0.0:8080", "target": "10.0.0.2:80", "fallback": ["10.0.0.3:80", "10.0.0.4:80"] }
@@ -239,6 +241,7 @@ A built-in resolver reads the host's DNS configuration (nameservers from `/etc/r
 Results are cached according to the DNS record's **TTL**: repeated lookups within the TTL hit the cache, and expired entries are re-queried automatically — after a domain's records change,
 **new** connections/sessions use the new address once the old TTL expires, no restart needed; established connections are unaffected and finish naturally.
 IP literals (including IPv6 in the `[::1]:80` form) bypass DNS. Invalid domain names or ports are reported as errors at startup.
+For a TCP target with multiple addresses, the first address is tried immediately. Further attempts start 250 ms apart or as soon as an attempt fails, with the other address family tried second when available. The first successful connection wins. All attempts share the target's 5-second timeout.
 
 Quota changes (including adding traffic) take effect as soon as the config file is saved (see "Config auto-reload"); used traffic is kept. With `state_file` enabled, used traffic is also restored from the database after a restart, so restarting does not reset the counters.
 
@@ -391,7 +394,7 @@ On Linux the data path uses kernel features while keeping byte-exact accounting 
 
 - **TCP zero-copy**: data moves socket → pipe → socket with `splice(2)` and never enters user space. A pipe is borrowed only while a direction is moving data and returned to a small per-thread pool when it goes idle or the connection ends, so idle connections hold none. A direction that keeps the pipe busy grows it from the default 64 KiB to 256 KiB, so bulk transfers need fewer system calls while light connections stay small. When no pipe of at least 64 KiB can be created (for example once the process user passes `fs.pipe-user-pages-soft`), that direction falls back to a plain 64 KiB buffer copy.
 - **UDP on every core**: each UDP listen port opens one socket per CPU (up to 8) with `SO_REUSEPORT`; the kernel hashes each client to a fixed socket, so every socket keeps its own sessions without lock contention. A side effect is that a second ports-box process running as the same user can bind the same UDP port and silently share its traffic instead of failing with "address in use".
-- **UDP batching**: packets are received in batches of up to 16 (`recvmmsg`) with UDP GRO, and coalesced packets are sent back out with UDP GSO, keeping the original datagram boundaries; if the NIC or path rejects GSO, the packets are sent one by one. IP fragmentation behaviour is left at the kernel default.
+- **UDP batching**: each socket adapts its receive batch size to traffic, up to 16 packets (`recvmmsg`) with UDP GRO. Worker threads reuse receive buffers across ports and sessions, so idle sessions hold no receive buffer. Coalesced packets are sent back out with UDP GSO, keeping the original datagram boundaries. If the NIC or path rejects GSO, the packets are sent one by one. IP fragmentation behaviour is left at the kernel default.
 - **Socket buffers**: UDP sockets ask for 4 MiB send and receive buffers; the kernel caps the request at `net.core.wmem_max` / `net.core.rmem_max`.
 
 Suggested sysctls for high-traffic hosts:

@@ -1,12 +1,13 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, timeout};
 use tracing::{info, warn};
 
+use crate::quota::clock;
 use crate::runtime::stopped;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,7 +32,6 @@ pub struct TargetPool {
     /// Milliseconds since `epoch` of each target's last confirmed delivery;
     /// pool creation counts as the initial confirmation.
     confirmed: Vec<AtomicU64>,
-    epoch: Instant,
 }
 
 impl TargetPool {
@@ -39,7 +39,8 @@ impl TargetPool {
         assert!(!targets.is_empty());
         let healthy = targets.iter().map(|_| AtomicBool::new(true)).collect();
         let (active, _) = watch::channel(0);
-        let confirmed = targets.iter().map(|_| AtomicU64::new(0)).collect();
+        let now = clock::now_ms();
+        let confirmed = targets.iter().map(|_| AtomicU64::new(now)).collect();
         Arc::new(Self {
             user,
             targets: targets.into_iter().map(Into::into).collect(),
@@ -48,7 +49,6 @@ impl TargetPool {
             active,
             cooldown,
             confirmed,
-            epoch: Instant::now(),
         })
     }
 
@@ -100,7 +100,14 @@ impl TargetPool {
     /// the primary health signal; a fresh confirmation also exempts the
     /// target from probing.
     pub fn confirm(&self, i: usize) {
-        self.confirmed[i].store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.confirm_at(i, clock::now_ms());
+    }
+
+    pub fn confirm_at(&self, i: usize, now: u64) {
+        let last = self.confirmed[i].load(Ordering::Relaxed);
+        if now > last {
+            self.confirmed[i].fetch_max(now, Ordering::Relaxed);
+        }
         self.mark_up(i);
     }
 
@@ -110,8 +117,7 @@ impl TargetPool {
         if !self.healthy[i].load(Ordering::Relaxed) {
             return true;
         }
-        let elapsed = (self.epoch.elapsed().as_millis() as u64)
-            .saturating_sub(self.confirmed[i].load(Ordering::Relaxed));
+        let elapsed = clock::now_ms().saturating_sub(self.confirmed[i].load(Ordering::Relaxed));
         elapsed >= interval.as_millis() as u64
     }
 

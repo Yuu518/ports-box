@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::num::NonZero;
@@ -11,13 +12,13 @@ use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use socket2::SockRef;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
 use crate::pool::{CONNECT_TIMEOUT, TargetPool};
-use crate::quota::{Direction, UserQuota, exhausted};
+use crate::quota::{Direction, UserQuota, clock, exhausted};
 use crate::runtime::stopped;
 
 const RECV_BUF: usize = 64 * 1024;
@@ -27,6 +28,11 @@ const MAX_SHARDS: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SESSIONS: usize = 4096;
 const MAX_PENDING_PACKETS: usize = 32;
+
+thread_local! {
+    static BATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub struct Endpoint {
     socket: UdpSocket,
@@ -47,12 +53,38 @@ impl Endpoint {
         })
     }
 
-    async fn recv(&self, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> io::Result<usize> {
+    async fn recv_one(&self) -> io::Result<(Vec<u8>, RecvMeta)> {
         self.socket
-            .async_io(Interest::READABLE, || {
-                self.state.recv((&self.socket).into(), bufs, meta)
+            .async_io(Interest::READABLE | Interest::ERROR, || {
+                REPLY.with_borrow_mut(|storage| {
+                    storage.resize(RECV_BUF, 0);
+                    let mut meta = [RecvMeta::default()];
+                    let mut bufs = [IoSliceMut::new(storage)];
+                    self.state
+                        .recv((&self.socket).into(), &mut bufs, &mut meta)?;
+                    Ok((std::mem::take(storage), meta[0]))
+                })
             })
             .await
+    }
+
+    fn try_send(&self, destination: SocketAddr, data: &[u8], stride: usize) -> io::Result<bool> {
+        if stride != 0 && data.len() > stride {
+            if data.len() > stride * self.state.max_gso_segments() {
+                return Ok(false);
+            }
+            return Ok(self
+                .socket
+                .try_io(Interest::WRITABLE, || {
+                    self.transmit(destination, data, stride)
+                })
+                .is_ok());
+        }
+        match self.socket.try_send(data) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     async fn send(&self, destination: SocketAddr, data: &[u8], stride: usize) -> io::Result<()> {
@@ -91,6 +123,14 @@ impl Endpoint {
         contents: &[u8],
         stride: usize,
     ) -> io::Result<()> {
+        self.socket
+            .async_io(Interest::WRITABLE, || {
+                self.transmit(destination, contents, stride)
+            })
+            .await
+    }
+
+    fn transmit(&self, destination: SocketAddr, contents: &[u8], stride: usize) -> io::Result<()> {
         let transmit = Transmit {
             destination,
             ecn: None,
@@ -98,11 +138,7 @@ impl Endpoint {
             segment_size: Some(stride),
             src_ip: None,
         };
-        self.socket
-            .async_io(Interest::WRITABLE, || {
-                self.state.try_send((&self.socket).into(), &transmit)
-            })
-            .await
+        self.state.try_send((&self.socket).into(), &transmit)
     }
 }
 
@@ -207,16 +243,21 @@ struct Session {
     /// Milliseconds since the relay's `epoch` of the last packet in either
     /// direction; used for idle collection.
     last_active: AtomicU64,
+    writable: Notify,
 }
 
 struct Pending {
     data: Box<[u8]>,
     stride: usize,
+    charged: bool,
 }
 
 enum Slot {
-    Opening(Vec<Pending>),
-    Open(Arc<Session>),
+    Opening(VecDeque<Pending>),
+    Open {
+        session: Arc<Session>,
+        queue: Option<VecDeque<Pending>>,
+    },
 }
 
 struct Relay {
@@ -241,64 +282,111 @@ impl Relay {
             + self.idle_timeout
     }
 
-    async fn forward(&self, session: &Session, data: &[u8], stride: usize) -> io::Result<()> {
-        if !self.quota.try_consume(data.len() as u64, Direction::Upload) {
-            return Ok(());
+    fn dispatch(self: &Arc<Self>, bufs: &[IoSliceMut<'_>], meta: &[RecvMeta]) {
+        if self.quota.is_exhausted() {
+            return;
         }
-        session.last_active.store(self.now_ms(), Ordering::Relaxed);
-        if let Err(e) = session.upstream.send(session.target, data, stride).await {
-            // An ICMP unreachable surfaces here on connected sockets: treat
-            // it as the target being down and shed the session so the next
-            // packet reopens against the new active target.
-            self.pool.mark_down(session.target_index);
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    async fn dispatch(self: &Arc<Self>, peer: SocketAddr, data: &[u8], stride: usize) {
-        let session = {
-            let mut map = self.sessions.lock().unwrap();
+        let now = self.now_ms();
+        let hour = clock::hour_at(now);
+        let mut map = self.sessions.lock().unwrap();
+        for (buf, meta) in bufs.iter().zip(meta) {
+            let peer = meta.addr;
+            let data = &buf[..meta.len];
+            let stride = meta.stride;
+            let packet = |charged| Pending {
+                data: data.into(),
+                stride,
+                charged,
+            };
             let len = map.len();
             match map.entry(peer) {
                 Entry::Occupied(mut slot) => match slot.get_mut() {
-                    Slot::Open(session) => Some(session.clone()),
-                    Slot::Opening(pending) => {
+                    Slot::Opening(pending)
+                    | Slot::Open {
+                        queue: Some(pending),
+                        ..
+                    } => {
                         if pending.len() < MAX_PENDING_PACKETS {
-                            pending.push(Pending {
-                                data: data.into(),
-                                stride,
-                            });
+                            pending.push_back(packet(false));
                         }
-                        None
+                    }
+                    Slot::Open { session, queue } => {
+                        if !self
+                            .quota
+                            .try_consume_at(data.len() as u64, Direction::Upload, hour)
+                        {
+                            break;
+                        }
+                        session.last_active.store(now, Ordering::Relaxed);
+                        match session.upstream.try_send(session.target, data, stride) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                *queue = Some(VecDeque::from([packet(true)]));
+                                session.writable.notify_one();
+                            }
+                            Err(e) => {
+                                debug!(user = %self.quota.name, %peer, "udp send failed: {e}");
+                                self.pool.mark_down(session.target_index);
+                                session.writable.notify_one();
+                                slot.remove();
+                            }
+                        }
                     }
                 },
                 Entry::Vacant(slot) => {
                     if len >= self.max_sessions {
                         debug!(user = %self.quota.name, %peer, "udp session limit reached, dropping packet");
                     } else {
-                        slot.insert(Slot::Opening(vec![Pending {
-                            data: data.into(),
-                            stride,
-                        }]));
+                        slot.insert(Slot::Opening(VecDeque::from([packet(false)])));
                         tokio::spawn(open_session(self.clone(), peer));
                     }
-                    None
                 }
             }
-        };
-        if let Some(session) = session
-            && let Err(e) = self.forward(&session, data, stride).await
-        {
-            debug!(user = %self.quota.name, %peer, "udp send failed: {e}");
-            self.remove_open(peer, &session);
         }
     }
 
-    fn remove_open(&self, peer: SocketAddr, session: &Arc<Session>) {
-        let mut map = self.sessions.lock().unwrap();
-        if matches!(map.get(&peer), Some(Slot::Open(s)) if Arc::ptr_eq(s, session)) {
-            map.remove(&peer);
+    async fn send_pending(&self, session: &Arc<Session>, peer: SocketAddr) -> io::Result<()> {
+        loop {
+            session.writable.notified().await;
+            loop {
+                let packet = {
+                    let mut map = self.sessions.lock().unwrap();
+                    let Some(Slot::Open {
+                        session: current,
+                        queue,
+                    }) = map.get_mut(&peer)
+                    else {
+                        return Ok(());
+                    };
+                    if !Arc::ptr_eq(current, session) {
+                        return Ok(());
+                    }
+                    let Some(packet) = queue.as_mut().and_then(VecDeque::pop_front) else {
+                        *queue = None;
+                        break;
+                    };
+                    packet
+                };
+                if !packet.charged
+                    && !self
+                        .quota
+                        .try_consume(packet.data.len() as u64, Direction::Upload)
+                {
+                    return Ok(());
+                }
+                session.last_active.store(self.now_ms(), Ordering::Relaxed);
+                if let Err(e) = session
+                    .upstream
+                    .send(session.target, &packet.data, packet.stride)
+                    .await
+                {
+                    // An ICMP unreachable surfaces here on connected sockets: treat
+                    // it as the target being down and shed the session so the next
+                    // packet reopens against the new active target.
+                    self.pool.mark_down(session.target_index);
+                    return Err(e);
+                }
+            }
         }
     }
 }
@@ -326,7 +414,7 @@ async fn serve_with_limit(
         shards.spawn(serve_shard(Arc::new(Relay {
             endpoint,
             sessions: Mutex::default(),
-            epoch: Instant::now(),
+            epoch: clock::epoch().into(),
             pool: pool.clone(),
             quota: quota.clone(),
             max_sessions: per_shard,
@@ -340,63 +428,105 @@ async fn serve_with_limit(
 async fn serve_shard(relay: Arc<Relay>) {
     let shutdown = stopped(relay.stop.clone());
     tokio::pin!(shutdown);
-    let mut storage = vec![0u8; RECV_BATCH * RECV_BUF];
-    let mut bufs: Vec<IoSliceMut> = storage.chunks_mut(RECV_BUF).map(IoSliceMut::new).collect();
+    let mut batch = 1;
     let mut meta = [RecvMeta::default(); RECV_BATCH];
-
     loop {
         let received = tokio::select! {
             biased;
             _ = &mut shutdown => return,
-            received = relay.endpoint.recv(&mut bufs, &mut meta) => received,
+            received = relay.endpoint.socket.async_io(Interest::READABLE, || {
+                BATCH.with_borrow_mut(|storage| {
+                    if storage.len() < batch * RECV_BUF {
+                        storage.resize(batch * RECV_BUF, 0);
+                    }
+                    let mut bufs: [_; RECV_BATCH] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
+                    for (buf, chunk) in bufs.iter_mut().take(batch).zip(storage.chunks_mut(RECV_BUF)) {
+                        *buf = IoSliceMut::new(chunk);
+                    }
+                    let count = relay.endpoint.state.recv(
+                        (&relay.endpoint.socket).into(), &mut bufs[..batch], &mut meta[..batch]
+                    )?;
+                    relay.dispatch(&bufs[..count], &meta[..count]);
+                    Ok(count)
+                })
+            }) => received,
         };
-        let count = match received {
-            Ok(count) => count,
-            Err(e) => {
-                warn!(user = %relay.quota.name, "udp recv failed: {e}");
-                continue;
+        match received {
+            Ok(count) if count == batch => {
+                batch = (batch * 2).min(RECV_BATCH).min(quinn_udp::BATCH_SIZE)
             }
-        };
-        if relay.quota.is_exhausted() {
-            continue;
-        }
-        for (buf, meta) in bufs.iter().zip(&meta).take(count) {
-            relay
-                .dispatch(meta.addr, &buf[..meta.len], meta.stride)
-                .await;
+            Ok(count) if count * 4 < batch => batch = (batch / 2).max(1),
+            Ok(_) => {}
+            Err(e) => warn!(user = %relay.quota.name, "udp recv failed: {e}"),
         }
     }
 }
 
 async fn open_session(relay: Arc<Relay>, peer: SocketAddr) {
-    let session = match connect_active(&relay).await {
-        Ok(session) => Arc::new(session),
-        Err(e) => {
-            debug!(user = %relay.quota.name, %peer, "udp session failed: {e}");
-            relay.sessions.lock().unwrap().remove(&peer);
-            return;
-        }
-    };
-    loop {
-        let pending = {
-            let mut map = relay.sessions.lock().unwrap();
-            match map.get_mut(&peer) {
-                Some(Slot::Opening(pending)) if !pending.is_empty() => std::mem::take(pending),
-                _ => {
-                    map.insert(peer, Slot::Open(session.clone()));
-                    break;
-                }
-            }
-        };
-        for packet in pending {
-            if let Err(e) = relay.forward(&session, &packet.data, packet.stride).await {
-                debug!(user = %relay.quota.name, %peer, "udp send failed: {e}");
-                relay.sessions.lock().unwrap().remove(&peer);
+    let mut opened = None;
+    let run = async {
+        let session = match connect_active(&relay).await {
+            Ok(session) => opened.insert(Arc::new(session)),
+            Err(e) => {
+                debug!(user = %relay.quota.name, %peer, "udp session failed: {e}");
                 return;
             }
+        };
+        {
+            let mut map = relay.sessions.lock().unwrap();
+            let Some(slot) = map.get_mut(&peer) else {
+                return;
+            };
+            let Slot::Opening(pending) = slot else { return };
+            let queue = Some(std::mem::take(pending));
+            *slot = Slot::Open {
+                session: session.clone(),
+                queue,
+            };
         }
+        session.writable.notify_one();
+        let mut active = relay.pool.subscribe();
+        tokio::select! {
+            biased;
+            _ = active_moved(&mut active, session.target_index) => {
+                debug!(user = %relay.quota.name, %peer, "udp session ended: active target changed");
+            }
+            _ = relay_idle(&relay, session) => {}
+            result = relay.send_pending(session, peer) => {
+                if let Err(e) = result {
+                    debug!(user = %relay.quota.name, %peer, "udp send failed: {e}");
+                }
+            }
+            _ = relay_downstream(&relay, session, peer) => {}
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = stopped(relay.stop.clone()) => {}
+        _ = exhausted(relay.quota.subscribe()) => {}
+        _ = run => {}
     }
-    relay_downstream(relay, session, peer).await;
+    // Only remove our own entry: the main loop may already have replaced it.
+    let mut map = relay.sessions.lock().unwrap();
+    if opened.is_none_or(|old| {
+        matches!(map.get(&peer), Some(Slot::Open { session, .. })
+        if Arc::ptr_eq(session, &old))
+    }) {
+        map.remove(&peer);
+    }
+}
+
+async fn relay_idle(relay: &Relay, session: &Session) {
+    let idle = tokio::time::sleep_until(relay.idle_deadline(session));
+    tokio::pin!(idle);
+    loop {
+        idle.as_mut().await;
+        let deadline = relay.idle_deadline(session);
+        if deadline <= Instant::now() {
+            return;
+        }
+        idle.as_mut().reset(deadline);
+    }
 }
 
 /// Opens a session to the pool's active target, falling through the
@@ -413,6 +543,7 @@ async fn connect_active(relay: &Relay) -> io::Result<Session> {
                     target,
                     target_index: i,
                     last_active: AtomicU64::new(relay.now_ms()),
+                    writable: Notify::new(),
                 });
             }
             Ok(Err(e)) => {
@@ -452,62 +583,40 @@ async fn connect_upstream(target: &str) -> io::Result<(Endpoint, SocketAddr)> {
 /// traffic, until the session idles out, the quota is exhausted, or the
 /// pool's active target moves away (failover or failback): ending the
 /// session then makes the client's next packet reopen on the right target.
-async fn relay_downstream(relay: Arc<Relay>, session: Arc<Session>, peer: SocketAddr) {
+async fn relay_downstream(relay: &Relay, session: &Session, peer: SocketAddr) {
     let quota = &relay.quota;
-    let mut active_rx = relay.pool.subscribe();
-    let mut storage = vec![0u8; RECV_BUF];
-    let mut bufs = [IoSliceMut::new(&mut storage)];
-    let mut meta = [RecvMeta::default()];
-    let idle = tokio::time::sleep_until(relay.idle_deadline(&session));
-    let drained = exhausted(quota.subscribe());
-    let removed = stopped(relay.stop.clone());
-    let moved = active_moved(&mut active_rx, session.target_index);
-    tokio::pin!(idle, drained, removed, moved);
     loop {
-        let received = tokio::select! {
-            r = session.upstream.recv(&mut bufs, &mut meta) => r,
-            () = &mut idle => {
-                let deadline = relay.idle_deadline(&session);
-                if deadline <= Instant::now() {
-                    break;
-                }
-                idle.as_mut().reset(deadline);
-                continue;
-            }
-            () = &mut drained => break,
-            () = &mut removed => break,
-            () = &mut moved => {
-                debug!(user = %quota.name, %peer, "udp session ended: active target changed");
-                break;
-            }
-        };
-        match received {
+        match session.upstream.recv_one().await {
             Err(e) => {
                 debug!(user = %quota.name, %peer, "udp session closed: {e}");
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                ) {
+                    relay.pool.mark_down(session.target_index);
+                }
                 break;
             }
-            Ok(_) => {
+            Ok((storage, RecvMeta { len, stride, .. })) => {
                 // A reply from upstream is proof the target is alive: the
                 // strongest health signal UDP can produce.
-                relay.pool.confirm(session.target_index);
-                let RecvMeta { len, stride, .. } = meta[0];
-                if !quota.try_consume(len as u64, Direction::Download) {
+                let now = relay.now_ms();
+                relay.pool.confirm_at(session.target_index, now);
+                if !quota.try_consume_at(len as u64, Direction::Download, clock::hour_at(now)) {
                     break;
                 }
-                session.last_active.store(relay.now_ms(), Ordering::Relaxed);
-                if relay
-                    .endpoint
-                    .send(peer, &bufs[0][..len], stride)
-                    .await
-                    .is_err()
-                {
+                session.last_active.store(now, Ordering::Relaxed);
+                let result = relay.endpoint.send(peer, &storage[..len], stride).await;
+                REPLY.with_borrow_mut(|buf| *buf = storage);
+                if result.is_err() {
                     break;
                 }
             }
         }
     }
-    // Only remove our own entry: the main loop may already have replaced it.
-    relay.remove_open(peer, &session);
 }
 
 /// Resolves once the pool's active target differs from `index`; pends
@@ -615,6 +724,101 @@ mod tests {
         assert_eq!((quota.upload(), quota.download()), (4, 4));
     }
 
+    fn test_relay(upstream: &UdpSocket, stop: watch::Receiver<()>) -> Arc<Relay> {
+        let target = upstream.local_addr().unwrap().to_string();
+        Arc::new(Relay {
+            endpoint: bind_shards("127.0.0.1:0".parse().unwrap(), 1)
+                .unwrap()
+                .pop()
+                .unwrap(),
+            sessions: Mutex::default(),
+            epoch: clock::epoch().into(),
+            pool: TargetPool::new("a".into(), vec![target], None),
+            quota: unlimited(),
+            max_sessions: 2,
+            idle_timeout: IDLE_TIMEOUT,
+            stop,
+        })
+    }
+
+    #[tokio::test]
+    async fn stopped_rule_discards_packets_still_opening() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, stop) = watch::channel(());
+        let relay = test_relay(&upstream, stop);
+        let quota = relay.quota.clone();
+        let mut meta = RecvMeta::default();
+        meta.addr = "127.0.0.1:9000".parse().unwrap();
+        meta.len = 1;
+        relay.dispatch(&[IoSliceMut::new(&mut [1])], &[meta]);
+        drop(tx);
+        drop(relay);
+        let mut buf = [0u8; 1];
+        assert!(
+            timeout(Duration::from_millis(100), upstream.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        assert_eq!(quota.upload(), 0);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn deferred_segments_keep_order_and_charge_once_without_blocking_other_peers() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = test_relay(&upstream, never_stop());
+        let dispatch = |port, payload: &mut [u8]| {
+            let mut meta = RecvMeta::default();
+            meta.addr = SocketAddr::from(([127, 0, 0, 1], port));
+            meta.len = payload.len();
+            meta.stride = 1;
+            relay.dispatch(&[IoSliceMut::new(payload)], &[meta]);
+        };
+        for port in [9000, 9001] {
+            dispatch(port, &mut [0]);
+            assert_eq!(recv(&upstream).await, Some(vec![0]));
+        }
+        dispatch(9000, &mut [1; 65]);
+        for i in 2..=33 {
+            dispatch(9000, &mut [i]);
+        }
+        dispatch(9001, &mut [99]);
+        assert_eq!(recv(&upstream).await, Some(vec![99]));
+        for _ in 0..65 {
+            assert_eq!(recv(&upstream).await, Some(vec![1]));
+        }
+        for i in 2..=32 {
+            assert_eq!(recv(&upstream).await, Some(vec![i]));
+        }
+        assert_eq!(relay.quota.upload(), 99);
+    }
+
+    #[tokio::test]
+    async fn reused_buffers_preserve_large_and_empty_datagrams() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap().to_string();
+        let pool = TargetPool::new("a".into(), vec![target], None);
+        let quota = unlimited();
+        let client = client(forwarder(pool, quota.clone(), MAX_SESSIONS).await).await;
+        let mut buf = vec![0; RECV_BUF];
+        for size in [4, 60000, 0, 9000, 1] {
+            let payload = vec![size as u8; size];
+            client.send(&payload).await.unwrap();
+            let (n, peer) = timeout(Duration::from_secs(2), upstream.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], payload);
+            upstream.send_to(&payload, peer).await.unwrap();
+            let n = timeout(Duration::from_secs(2), client.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], payload);
+        }
+        assert_eq!((quota.upload(), quota.download()), (69005, 69005));
+    }
+
     #[tokio::test]
     async fn sharded_listener_serves_every_client() {
         let quota = unlimited();
@@ -694,6 +898,29 @@ mod tests {
             }
         }
         assert_eq!(reply.as_deref(), Some(&b"b2"[..]));
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn refused_reply_switches_to_fallback() {
+        let backup = tagged_echo(b"b").await;
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pool = TargetPool::new(
+            "a".into(),
+            vec![closed.local_addr().unwrap().to_string(), backup],
+            None,
+        );
+        let client = client(forwarder(pool.clone(), unlimited(), MAX_SESSIONS).await).await;
+        let mut active = pool.subscribe();
+        drop(closed);
+        client.send(b"1").await.unwrap();
+        timeout(Duration::from_secs(2), active.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool.pick().0, 1);
+        client.send(b"2").await.unwrap();
+        assert_eq!(recv(&client).await.as_deref(), Some(&b"b2"[..]));
     }
 
     #[tokio::test]

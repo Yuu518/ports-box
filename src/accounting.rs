@@ -30,7 +30,10 @@ fn provider_fetch() -> Fetch {
 }
 
 #[derive(Default)]
-pub struct RemoteLimits(RwLock<Option<HashMap<String, u64>>>);
+pub struct RemoteLimits {
+    values: RwLock<Option<HashMap<String, u64>>>,
+    pub update: tokio::sync::Mutex<()>,
+}
 
 impl RemoteLimits {
     pub fn new(book: &Book) -> Arc<Self> {
@@ -42,11 +45,11 @@ impl RemoteLimits {
     }
 
     pub fn snapshot(&self) -> Option<HashMap<String, u64>> {
-        self.0.read().unwrap().clone()
+        self.values.read().unwrap().clone()
     }
 
     fn set(&self, limits: HashMap<String, u64>) {
-        *self.0.write().unwrap() = Some(limits);
+        *self.values.write().unwrap() = Some(limits);
     }
 }
 
@@ -263,12 +266,12 @@ impl Engine {
     }
 
     async fn sync(&mut self) -> Result<(), String> {
-        let config = self.config();
+        let live = self.live.borrow().clone();
+        let config = &live.config;
         let result = match config.accounting.active_remote() {
             Some(remote) => {
                 self.last_attempt = Some(unix_now());
-                let remote = remote.clone();
-                self.sync_with(&config, &remote).await
+                self.sync_with(&live, remote).await
             }
             None => Err("remote accounting is off".into()),
         };
@@ -283,11 +286,17 @@ impl Engine {
         result
     }
 
-    async fn sync_with(&mut self, config: &Config, remote: &RemoteConfig) -> Result<(), String> {
+    async fn sync_with(&mut self, live: &Live, remote: &RemoteConfig) -> Result<(), String> {
+        let config = &live.config;
         if !self.book.migrated && self.members(config).is_empty() {
             return Err("waiting for a user before remote accounting can start".into());
         }
         let fetched = (self.fetch)(remote.clone()).await?;
+        let limits = self.limits.clone();
+        let _update = limits.update.lock().await;
+        if self.live.borrow().revision != live.revision {
+            return Err("configuration changed during remote sync".into());
+        }
         if fetched.ignored != self.ignored && !fetched.ignored.is_empty() {
             info!(
                 "ignoring {} traffic packages outside {}",
@@ -319,6 +328,8 @@ impl Engine {
     }
 
     async fn transfer(&mut self, from: &str, to: &str, amount: u64) -> Result<(), String> {
+        let limits = self.limits.clone();
+        let _update = limits.update.lock().await;
         let config = self.config();
         let members = self.members(&config);
         let mut book = self.book.clone();
@@ -331,6 +342,8 @@ impl Engine {
     }
 
     async fn allocate(&mut self, to: Option<&str>, amount: Option<u64>) -> Result<(), String> {
+        let limits = self.limits.clone();
+        let _update = limits.update.lock().await;
         let config = self.config();
         let members = self.members(&config);
         let mut book = self.book.clone();
@@ -381,6 +394,7 @@ impl Engine {
                     if changed.is_err() {
                         return;
                     }
+                    let _update = self.limits.update.lock().await;
                     let config = self.config();
                     let now = Watched::of(&config);
                     if now != watched {
@@ -615,6 +629,51 @@ mod tests {
         assert!(!fetched.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!status.borrow().migrated);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn switching_offline_discards_in_flight_sync() {
+        let live = live(REMOTE);
+        let a = quota("a");
+        let users = watch::Sender::new(Arc::new(UserSet::new(vec![a.clone()])));
+        let limits = RemoteLimits::new(&Book::default());
+        let mut engine = Engine::new(
+            None,
+            live.subscribe(),
+            users.subscribe(),
+            limits.clone(),
+            Book::default(),
+            Vec::new(),
+        )
+        .with_fetch(Arc::new(move |_| {
+            live.send_modify(|current| {
+                let mut config = current.config.clone();
+                config.accounting.mode = Mode::Offline;
+                *current = Arc::new(Live {
+                    config,
+                    revision: 1,
+                    from_panel: false,
+                });
+            });
+            Box::pin(async {
+                Ok(Fetched {
+                    packages: vec![Package {
+                        id: "p".into(),
+                        name: "p".into(),
+                        region: "cn-shanghai".into(),
+                        total: 100,
+                        available: 100,
+                        status: "Effective".into(),
+                        expiry: String::new(),
+                    }],
+                    ignored: Vec::new(),
+                })
+            })
+        }));
+        assert!(engine.sync().await.is_err());
+        assert!(!engine.status().borrow().migrated);
+        assert!(limits.snapshot().is_none());
+        assert_eq!(a.limit(), Some(1000));
     }
 
     #[tokio::test]
